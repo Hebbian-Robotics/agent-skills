@@ -1,13 +1,14 @@
 ---
 name: devbox-setup
-description: Set up a shared cloud dev VM ("devbox") with zero public ports — Tailscale + Tailscale SSH for identity-based auth, mosh + tmux for sessions that survive laptop sleep and reboots, reliable clipboard paths with explicit mosh limitations, and a cloud-native break-glass path (GCP IAP or AWS SSM). Use when provisioning a team devbox, onboarding a teammate onto one, debugging devbox connection/clipboard/session problems, or pasting local screenshots/images into a remote agent session.
+description: Set up a shared cloud dev VM ("devbox") with no public application or SSH ports—only provider-recommended Tailscale UDP ingress where needed—plus Tailscale SSH for identity-based auth, mosh + tmux for sessions that survive laptop sleep and reboots, reliable clipboard paths with explicit mosh limitations, and a cloud-native break-glass path (GCP IAP or AWS SSM). Use when provisioning a team devbox, onboarding a teammate onto one, debugging devbox connection/clipboard/session problems, or pasting local screenshots/images into a remote agent session.
 ---
 
-# Cloud devbox: roaming-proof access with no public ports
+# Cloud devbox: roaming-proof access with no public SSH
 
 A recipe for a shared Linux VM that a small team can use as a persistent dev machine:
 
-- **No public SSH.** Nothing listens to the internet; day-to-day access rides Tailscale.
+- **No public application or SSH ports.** Day-to-day access rides Tailscale; expose only a
+  provider-recommended Tailscale transport port such as UDP `41641` on tagged GCE nodes.
 - **Identity auth.** Tailscale SSH means no key management — your tailnet login is your credential.
 - **Sessions survive everything.** mosh handles laptop sleep / Wi-Fi roaming; tmux + resurrect
   survive VM reboots. Clipboard behavior depends on the transport: OSC 52 works over SSH,
@@ -26,7 +27,7 @@ to their own unix account on the VM. Never copy another person's `~/.ssh`, token
 
 Use on-demand/standard provisioning (not spot/preemptible) so the VM isn't reclaimed mid-session.
 The goal state is identical on every cloud: **a verified keyboard-independent break-glass path
-first, then zero internet-facing ports.**
+first, then no internet-facing application or administrative ports.**
 
 ### GCP (GCE)
 
@@ -42,7 +43,19 @@ gcloud compute ssh <VM> --zone <ZONE> --tunnel-through-iap --command 'echo iap-o
 # Only then close public SSH (first check what else shares the network —
 # every VM on it loses public 22):
 gcloud compute firewall-rules delete <RULE_ALLOWING_PUBLIC_22>
+
+# Make direct Tailscale paths deterministic on GCE without opening the port on
+# unrelated instances. Apply one shared network tag to every Tailscale node:
+gcloud compute instances add-tags <VM> --tags tailscale-node --zone <ZONE> --project <PROJECT>
+gcloud compute firewall-rules create allow-tailscale-direct-udp \
+  --network <NETWORK> --direction INGRESS --allow udp:41641 \
+  --source-ranges 0.0.0.0/0 --target-tags tailscale-node --project <PROJECT>
 ```
+
+Tailscale can work without the UDP rule by initiating outbound connections or relaying through
+DERP, but its GCE guide recommends inbound UDP `41641` to make direct paths reliable. Scope the
+rule with a GCE network tag instead of applying it to every VM. Add a separate `::/0` rule only
+when the target interface actually uses IPv6; an IPv4-only GCE interface does not need it.
 
 ### AWS (EC2)
 
@@ -72,8 +85,9 @@ sudo tailscale set --ssh=true            # identity-based SSH; add --accept-risk
 Name nodes so they scale — `gcp-devbox`, `aws-devbox`, not just `devbox` (rename later with
 `sudo tailscale set --hostname <new>`).
 
-No inbound firewall rule is needed for Tailscale — WireGuard punches out on UDP and falls back
-to TCP-443 relays, so it works even from UDP-hostile networks (mosh's UDP rides inside the tunnel).
+Outside GCE, an inbound firewall rule is not required for basic connectivity: WireGuard can punch
+out over UDP and Tailscale falls back to TCP-443 relays. Prefer the provider-specific direct-path
+rule above when the cloud integration guide recommends one. Mosh's UDP rides inside the tailnet.
 
 Optional cost saver: if nobody runs overnight jobs, add an auto-stop schedule (GCP instance
 schedules / AWS EventBridge Scheduler) — with a pinned IP, a stopped VM restarts with nothing broken.
@@ -81,13 +95,25 @@ schedules / AWS EventBridge Scheduler) — with a pinned IP, a stopped VM restar
 ## 2. Onboard a person (admin, once per person)
 
 1. Unix account on the VM: `sudo adduser <USER> && sudo usermod -aG sudo <USER>`
-2. Tailnet SSH ACL (login.tailscale.com/admin/acls) — the default rule only lets owners onto
-   their own devices, and its `check` action forces a browser re-auth every ~12h, which hangs
-   unattended/scripted ssh. Grant each person explicit access with `accept`:
+2. For a shared, long-lived server, assign a tailnet tag such as `tag:devbox` instead of leaving
+   the node owned by one person's identity. Define its owners and allowed people in the tailnet
+   policy, then grant normal SSH access with `accept`:
    ```json
-   "ssh": [{"action": "accept", "src": ["<person@tailnet-login>"], "dst": ["<NODE's tailnet IP>"], "users": ["<USER>"]}]
+   "groups": {"group:devbox-users": ["<person@tailnet-login>"]},
+   "tagOwners": {"tag:devbox": ["autogroup:admin"]},
+   "grants": [{"src": ["group:devbox-users"], "dst": ["tag:devbox"], "ip": ["*"]}],
+   "ssh": [{"action": "accept", "src": ["group:devbox-users"], "dst": ["tag:devbox"], "users": ["<USER>"]}]
    ```
-3. Break-glass IAM: on GCP, **Compute Instance Admin** + **IAP-secured Tunnel User**;
+   Merge these entries into the existing policy instead of replacing unrelated groups, grants,
+   or SSH rules. An overlapping `check` rule wins over `accept`, so narrow or remove any `check`
+   rule that still matches the same source, destination, and Unix user. `accept` removes the
+   default browser re-authentication prompt (normally every 12 hours); the device tag alone does
+   not.
+3. Disable node-key expiry for the trusted server on the admin console's Machines page. A device
+   first authenticated with a tag has expiry disabled by default, but adding a tag later does not
+   change an existing expiry setting until the node reauthenticates. Explicitly disabling expiry
+   is clearer and avoids losing access months later.
+4. Break-glass IAM: on GCP, **Compute Instance Admin** + **IAP-secured Tunnel User**;
    on AWS, an IAM identity allowed `ssm:StartSession` on the instance.
 
 ## 3. Your laptop (each person)
